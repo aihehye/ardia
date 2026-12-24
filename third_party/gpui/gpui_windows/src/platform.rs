@@ -87,6 +87,7 @@ pub struct WindowsPlatform {
     /// Created with `headless()`: never windowed, and without a real text system.
     headless: bool,
     icon: HICON,
+    small_icon: HICON,
     background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
@@ -325,10 +326,10 @@ impl WindowsPlatform {
 
         let drop_target_helper =
             (!headless).then(crate::fast::drop_target_helper::LazyDropTargetHelper::new);
-        let icon = if !headless {
-            load_icon().unwrap_or_default()
+        let (icon, small_icon) = if !headless {
+            load_icons().unwrap_or_default()
         } else {
-            HICON::default()
+            (HICON::default(), HICON::default())
         };
 
         Ok(Self {
@@ -339,6 +340,7 @@ impl WindowsPlatform {
             vsync_stop: RefCell::new(None),
             headless,
             icon,
+            small_icon,
             background_executor,
             foreground_executor,
             text_system,
@@ -370,6 +372,7 @@ impl WindowsPlatform {
     fn generate_creation_info(&self) -> WindowCreationInfo {
         WindowCreationInfo {
             icon: self.icon,
+            small_icon: self.small_icon,
             executor: self.foreground_executor.clone(),
             current_cursor: self.inner.state.current_cursor.get(),
             cursor_visible: self.inner.state.cursor_visible.clone(),
@@ -1861,6 +1864,7 @@ impl Drop for WindowsPlatform {
 
 pub(crate) struct WindowCreationInfo {
     pub(crate) icon: HICON,
+    pub(crate) small_icon: HICON,
     pub(crate) executor: ForegroundExecutor,
     pub(crate) current_cursor: Option<HCURSOR>,
     pub(crate) cursor_visible: Arc<AtomicBool>,
@@ -2096,20 +2100,83 @@ pub(crate) fn file_save_dialog(
     Ok(Some(file_system_path(&item)?))
 }
 
-fn load_icon() -> Result<HICON> {
-    let module = unsafe { GetModuleHandleW(None).context("unable to get module handle")? };
-    let handle = unsafe {
+enum IconResourceName {
+    Id(u16),
+    Name(Vec<u16>),
+}
+
+unsafe extern "system" fn first_icon_resource_name(
+    _module: HMODULE,
+    _res_type: PCWSTR,
+    name: PCWSTR,
+    lparam: isize,
+) -> BOOL {
+    let slot = unsafe { &mut *(lparam as *mut Option<IconResourceName>) };
+    if slot.is_some() {
+        return FALSE;
+    }
+    let addr = name.0 as usize;
+    if addr != 0 && addr <= u16::MAX as usize {
+        *slot = Some(IconResourceName::Id(addr as u16));
+    } else if !name.is_null() {
+        let mut wide = unsafe { name.as_wide() }.to_vec();
+        wide.push(0);
+        *slot = Some(IconResourceName::Name(wide));
+    }
+    FALSE
+}
+
+fn first_icon_resource(module: HMODULE) -> Option<IconResourceName> {
+    let mut found: Option<IconResourceName> = None;
+    let _ = unsafe {
+        EnumResourceNamesW(
+            Some(module),
+            RT_GROUP_ICON,
+            Some(first_icon_resource_name),
+            (&mut found as *mut Option<IconResourceName>) as isize,
+        )
+    };
+    found
+}
+
+fn load_icons_from_module(module: HMODULE) -> Result<(HICON, HICON)> {
+    let resource = first_icon_resource(module).unwrap_or(IconResourceName::Id(1));
+    let name_ptr = match &resource {
+        IconResourceName::Id(id) => PCWSTR(*id as usize as *const u16),
+        IconResourceName::Name(wide) => PCWSTR(wide.as_ptr()),
+    };
+    let big = unsafe {
         LoadImageW(
             Some(module.into()),
-            windows::core::PCWSTR(1 as _),
+            name_ptr,
             IMAGE_ICON,
             0,
             0,
             LR_DEFAULTSIZE | LR_SHARED,
         )
-        .context("unable to load icon file")?
+        .context("unable to load default window icon")?
     };
-    Ok(HICON(handle.0))
+    let big = HICON(big.0);
+    let small_cx = unsafe { GetSystemMetrics(SM_CXSMICON) };
+    let small_cy = unsafe { GetSystemMetrics(SM_CYSMICON) };
+    let small = unsafe {
+        LoadImageW(
+            Some(module.into()),
+            name_ptr,
+            IMAGE_ICON,
+            small_cx,
+            small_cy,
+            LR_SHARED,
+        )
+        .map(|handle| HICON(handle.0))
+        .unwrap_or(big)
+    };
+    Ok((big, small))
+}
+
+fn load_icons() -> Result<(HICON, HICON)> {
+    let module = unsafe { GetModuleHandleW(None).context("unable to get module handle")? };
+    load_icons_from_module(module)
 }
 
 #[inline]
@@ -2350,7 +2417,10 @@ mod tests {
     };
     use windows::core::{PCWSTR, PWSTR};
 
-    use super::{encode_restart_arguments, username_and_password};
+    use super::{
+        IconResourceName, encode_restart_arguments, first_icon_resource, load_icons_from_module,
+        username_and_password,
+    };
 
     #[test]
     fn vsync_dispatch_accepts_a_window_closed_after_taking_its_request() {
@@ -2567,5 +2637,43 @@ mod tests {
                 vec![6],
             )),
         );
+    }
+
+    #[test]
+    fn test_load_icons_from_module_supports_named_and_numeric_resources() {
+        use windows::Win32::Foundation::FreeLibrary;
+        use windows::Win32::System::LibraryLoader::{
+            GetModuleHandleW, LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE,
+            LoadLibraryExW,
+        };
+        use windows::core::w;
+
+        let cmd_module = unsafe {
+            LoadLibraryExW(
+                w!("cmd.exe"),
+                None,
+                LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE,
+            )
+            .expect("cmd.exe should be loadable as a resource module")
+        };
+        let resource = first_icon_resource(cmd_module);
+        assert!(
+            matches!(resource, Some(IconResourceName::Name(_))),
+            "expected cmd.exe to expose a string-named RT_GROUP_ICON"
+        );
+        let (big, small) = load_icons_from_module(cmd_module)
+            .expect("string-named RT_GROUP_ICON should load both big and small icons");
+        assert!(!big.is_invalid());
+        assert!(!small.is_invalid());
+        unsafe {
+            let _ = FreeLibrary(cmd_module);
+        }
+
+        let user32_module =
+            unsafe { GetModuleHandleW(w!("user32.dll")).expect("user32.dll should be loaded") };
+        let (user32_big, user32_small) = load_icons_from_module(user32_module)
+            .expect("numeric RT_GROUP_ICON should load both big and small icons");
+        assert!(!user32_big.is_invalid());
+        assert!(!user32_small.is_invalid());
     }
 }
