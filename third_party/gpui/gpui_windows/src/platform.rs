@@ -2139,7 +2139,30 @@ fn first_icon_resource(module: HMODULE) -> Option<IconResourceName> {
     found
 }
 
-fn load_icons_from_module(module: HMODULE) -> Result<(HICON, HICON)> {
+struct WindowIcons {
+    big: HICON,
+    small: HICON,
+    owns_small: bool,
+}
+
+impl WindowIcons {
+    fn into_leaked_handles(self) -> (isize, isize) {
+        let icons = std::mem::ManuallyDrop::new(self);
+        (icons.big.0 as isize, icons.small.0 as isize)
+    }
+}
+
+impl Drop for WindowIcons {
+    fn drop(&mut self) {
+        if self.owns_small {
+            unsafe {
+                let _ = DestroyIcon(self.small);
+            }
+        }
+    }
+}
+
+fn load_icons_from_module(module: HMODULE) -> Result<WindowIcons> {
     let resource = first_icon_resource(module).unwrap_or(IconResourceName::Id(1));
     let name_ptr = match &resource {
         IconResourceName::Id(id) => PCWSTR(*id as usize as *const u16),
@@ -2166,17 +2189,32 @@ fn load_icons_from_module(module: HMODULE) -> Result<(HICON, HICON)> {
             IMAGE_ICON,
             small_cx,
             small_cy,
-            LR_SHARED,
+            IMAGE_FLAGS(0),
         )
         .map(|handle| HICON(handle.0))
-        .unwrap_or(big)
+        .ok()
     };
-    Ok((big, small))
+    let (small, owns_small) = match small {
+        Some(small) => (small, small != big),
+        None => (big, false),
+    };
+    Ok(WindowIcons {
+        big,
+        small,
+        owns_small,
+    })
 }
 
 fn load_icons() -> Result<(HICON, HICON)> {
-    let module = unsafe { GetModuleHandleW(None).context("unable to get module handle")? };
-    load_icons_from_module(module)
+    static ICONS: std::sync::OnceLock<Option<(isize, isize)>> = std::sync::OnceLock::new();
+    let handles = ICONS.get_or_init(|| {
+        let module = unsafe { GetModuleHandleW(None).ok()? };
+        load_icons_from_module(module)
+            .ok()
+            .map(WindowIcons::into_leaked_handles)
+    });
+    let (big, small) = (*handles).context("unable to load default window icons")?;
+    Ok((HICON(big as _), HICON(small as _)))
 }
 
 #[inline]
@@ -2639,6 +2677,28 @@ mod tests {
         );
     }
 
+    fn icon_bitmap_size(icon: windows::Win32::UI::WindowsAndMessaging::HICON) -> (i32, i32) {
+        use windows::Win32::Graphics::Gdi::{BITMAP, DeleteObject, GetObjectW};
+        use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
+
+        let mut info = ICONINFO::default();
+        unsafe { GetIconInfo(icon, &mut info) }.expect("GetIconInfo should succeed");
+        let mut bitmap = BITMAP::default();
+        let read = unsafe {
+            GetObjectW(
+                info.hbmColor.into(),
+                std::mem::size_of::<BITMAP>() as i32,
+                Some((&mut bitmap as *mut BITMAP).cast()),
+            )
+        };
+        unsafe {
+            let _ = DeleteObject(info.hbmColor.into());
+            let _ = DeleteObject(info.hbmMask.into());
+        }
+        assert_eq!(read, std::mem::size_of::<BITMAP>() as i32);
+        (bitmap.bmWidth, bitmap.bmHeight)
+    }
+
     #[test]
     fn test_load_icons_from_module_supports_named_and_numeric_resources() {
         use windows::Win32::Foundation::FreeLibrary;
@@ -2646,7 +2706,14 @@ mod tests {
             GetModuleHandleW, LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE,
             LoadLibraryExW,
         };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
+        };
         use windows::core::w;
+
+        let expected_big = unsafe { (GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON)) };
+        let expected_small =
+            unsafe { (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON)) };
 
         let cmd_module = unsafe {
             LoadLibraryExW(
@@ -2661,19 +2728,28 @@ mod tests {
             matches!(resource, Some(IconResourceName::Name(_))),
             "expected cmd.exe to expose a string-named RT_GROUP_ICON"
         );
-        let (big, small) = load_icons_from_module(cmd_module)
+        let cmd_icons = load_icons_from_module(cmd_module)
             .expect("string-named RT_GROUP_ICON should load both big and small icons");
-        assert!(!big.is_invalid());
-        assert!(!small.is_invalid());
+        assert!(!cmd_icons.big.is_invalid());
+        assert!(!cmd_icons.small.is_invalid());
+        assert!(cmd_icons.owns_small);
+        assert_ne!(cmd_icons.small, cmd_icons.big);
+        assert_eq!(icon_bitmap_size(cmd_icons.big), expected_big);
+        assert_eq!(icon_bitmap_size(cmd_icons.small), expected_small);
+        drop(cmd_icons);
         unsafe {
             let _ = FreeLibrary(cmd_module);
         }
 
         let user32_module =
             unsafe { GetModuleHandleW(w!("user32.dll")).expect("user32.dll should be loaded") };
-        let (user32_big, user32_small) = load_icons_from_module(user32_module)
+        let user32_icons = load_icons_from_module(user32_module)
             .expect("numeric RT_GROUP_ICON should load both big and small icons");
-        assert!(!user32_big.is_invalid());
-        assert!(!user32_small.is_invalid());
+        assert!(!user32_icons.big.is_invalid());
+        assert!(!user32_icons.small.is_invalid());
+        assert!(user32_icons.owns_small);
+        assert_ne!(user32_icons.small, user32_icons.big);
+        assert_eq!(icon_bitmap_size(user32_icons.big), expected_big);
+        assert_eq!(icon_bitmap_size(user32_icons.small), expected_small);
     }
 }
